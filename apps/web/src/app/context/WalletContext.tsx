@@ -5,7 +5,7 @@
  * Uses TanStack Query hooks from @/_lib/hooks/finance for data fetching/mutations.
  */
 
-import { createContext, useContext, ReactNode, useMemo, useState, useCallback, useEffect } from 'react';
+import { createContext, useContext, ReactNode, useMemo, useState, useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useWallets } from '@/_lib/hooks/finance';
 import { walletAPI, Wallet } from '@finance/api-client';
@@ -52,6 +52,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const { data: walletsData, isLoading, refetch: refreshWallets } = useWallets();
 
+  // Sync wallets from TanStack Query cache
   useEffect(() => {
     if (walletsData) {
       setWallets(walletsData);
@@ -79,11 +80,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       });
       
       await refreshWallets();
-      queryClient.invalidateQueries({ queryKey: ['wallets'] });
+      await queryClient.invalidateQueries({ queryKey: ['wallets'] });
       toast.success('Đã thêm ví mới');
       return newWallet;
     } catch (error) {
-      console.error('Error adding wallet:', error);
+      if (process.env.NODE_ENV !== 'production') console.error('Error adding wallet:', error);
       toast.error('Không thể thêm ví mới');
       throw error;
     }
@@ -93,10 +94,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     try {
       await walletAPI.update(id, updates);
       await refreshWallets();
-      queryClient.invalidateQueries({ queryKey: ['wallets'] });
+      await queryClient.invalidateQueries({ queryKey: ['wallets'] });
       toast.success('Đã cập nhật ví');
     } catch (error) {
-      console.error('Error updating wallet:', error);
+      if (process.env.NODE_ENV !== 'production') console.error('Error updating wallet:', error);
       toast.error('Không thể cập nhật ví');
       throw error;
     }
@@ -106,10 +107,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     try {
       await walletAPI.delete(id);
       await refreshWallets();
-      queryClient.invalidateQueries({ queryKey: ['wallets'] });
+      await queryClient.invalidateQueries({ queryKey: ['wallets'] });
       toast.success('Đã xóa ví');
     } catch (error) {
-      console.error('Error deleting wallet:', error);
+      if (process.env.NODE_ENV !== 'production') console.error('Error deleting wallet:', error);
       toast.error('Không thể xóa ví');
       throw error;
     }
@@ -121,10 +122,10 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       // For now, let's just update the target wallet and refresh
       await walletAPI.update(id, { isDefault: true });
       await refreshWallets();
-      queryClient.invalidateQueries({ queryKey: ['wallets'] });
+      await queryClient.invalidateQueries({ queryKey: ['wallets'] });
       toast.success('Đã đặt làm ví mặc định');
     } catch (error) {
-      console.error('Error setting default wallet:', error);
+      if (process.env.NODE_ENV !== 'production') console.error('Error setting default wallet:', error);
       toast.error('Không thể đặt ví mặc định');
       throw error;
     }

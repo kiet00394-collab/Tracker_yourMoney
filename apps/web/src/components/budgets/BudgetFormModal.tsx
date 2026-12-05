@@ -7,7 +7,7 @@
  */
 
 import { useState, useEffect } from 'react';
-import { X, Info, AlertCircle } from 'lucide-react';
+import { X, Info, AlertCircle, Loader2 } from 'lucide-react';
 import { useCategories } from '@/_lib/hooks/finance';
 import { formatVND, Category } from '@finance/api-client';
 
@@ -18,6 +18,7 @@ interface BudgetFormModalProps {
   onClose: () => void;
   onSubmit: (data: BudgetFormData) => void;
   initialData?: any;
+  isPending?: boolean;
 }
 
 export interface BudgetFormData {
@@ -28,7 +29,6 @@ export interface BudgetFormData {
   endDate: string;
   isAllCategories: boolean;
   categoryIds: number[];
-  walletScope: 'all' | 'specific';
 }
 
 const PERIODS: { value: BudgetPeriod; label: string }[] = [
@@ -88,26 +88,12 @@ function getDefaultDates(period: BudgetPeriod): { start: string; end: string } {
 }
 
 // ─── Main Component ───────────────────────────────────────────────────────────
-export function BudgetFormModal({ isOpen, onClose, onSubmit, initialData }: BudgetFormModalProps) {
+export function BudgetFormModal({ isOpen, onClose, onSubmit, initialData, isPending }: BudgetFormModalProps) {
   const isEditing = !!initialData;
   const { data: categories = [], isLoading: categoriesLoading } = useCategories();
-  const apiExpenseCategories = categories.filter((c: Category) => c.type === 'expense');
-
-  // Fallback mock categories khi backend chưa chạy / chưa có data
-  const MOCK_EXPENSE_CATEGORIES: Category[] = [
-    { id: 101, name: 'Ăn uống', icon: '🍜', color: '#F59E0B', type: 'expense' },
-    { id: 102, name: 'Đồ uống', icon: '🧃', color: '#3B82F6', type: 'expense' },
-    { id: 103, name: 'Di chuyển', icon: '🚗', color: '#EAB308', type: 'expense' },
-    { id: 104, name: 'Mua sắm', icon: '🛍️', color: '#EC4899', type: 'expense' },
-    { id: 105, name: 'Sức khỏe', icon: '💊', color: '#10B981', type: 'expense' },
-    { id: 106, name: 'Giải trí', icon: '🎬', color: '#8B5CF6', type: 'expense' },
-    { id: 107, name: 'Hóa đơn', icon: '📄', color: '#6B7280', type: 'expense' },
-    { id: 108, name: 'Nhà cửa', icon: '🏠', color: '#EF4444', type: 'expense' },
-    { id: 109, name: 'Giáo dục', icon: '📚', color: '#6366F1', type: 'expense' },
-    { id: 110, name: 'Tiện ích', icon: '⚡', color: '#F97316', type: 'expense' },
-    { id: 111, name: 'Khác', icon: '💳', color: '#14B8A6', type: 'expense' },
-  ];
-  const EXPENSE_CATEGORIES = apiExpenseCategories.length > 0 ? apiExpenseCategories : MOCK_EXPENSE_CATEGORIES;
+  const EXPENSE_CATEGORIES = categories.filter(
+    (c: Category) => c.type === 'expense' && c.name !== 'Tiết Kiệm',
+  );
 
   const [name, setName] = useState('');
   const [limitInput, setLimitInput] = useState('');
@@ -116,7 +102,6 @@ export function BudgetFormModal({ isOpen, onClose, onSubmit, initialData }: Budg
   const [endDate, setEndDate] = useState('');
   const [isAllCategories, setIsAllCategories] = useState(false);
   const [selectedCats, setSelectedCats] = useState<number[]>([]);
-  const [walletScope, setWalletScope] = useState<'all' | 'specific'>('all');
   const [showValidationHint, setShowValidationHint] = useState(false);
 
   // Điền dữ liệu khi edit
@@ -132,7 +117,6 @@ export function BudgetFormModal({ isOpen, onClose, onSubmit, initialData }: Budg
         ? initialData.categories.map((c: any) => c.id)
         : (initialData.categoryIds || []);
       setSelectedCats(catIds);
-      setWalletScope(initialData.walletScope || initialData.wallet_scope || 'all');
     } else {
       setName('');
       setLimitInput('');
@@ -142,7 +126,6 @@ export function BudgetFormModal({ isOpen, onClose, onSubmit, initialData }: Budg
       setEndDate(dates.end);
       setIsAllCategories(false);
       setSelectedCats([]);
-      setWalletScope('all');
     }
     setShowValidationHint(false);
   }, [initialData, isOpen]);
@@ -185,9 +168,7 @@ export function BudgetFormModal({ isOpen, onClose, onSubmit, initialData }: Budg
       endDate,
       isAllCategories,
       categoryIds: selectedCats,
-      walletScope,
     });
-    onClose();
   };
 
   if (!isOpen) return null;
@@ -428,14 +409,19 @@ export function BudgetFormModal({ isOpen, onClose, onSubmit, initialData }: Budg
             </button>
             <button
               type="submit"
-              className={`flex-1 py-3 rounded-xl text-[14px] font-bold text-white transition-all ${
-                isValid
+              disabled={!isValid || isPending}
+              className={`flex-1 py-3 rounded-xl text-[14px] font-bold text-white transition-all flex items-center justify-center gap-2 ${
+                isValid && !isPending
                   ? 'hover:opacity-90 active:scale-95'
                   : 'opacity-60 cursor-not-allowed'
               }`}
               style={{ background: 'linear-gradient(135deg, #4361ee, #6366f1)' }}
             >
-              {isEditing ? 'Cập nhật' : 'Tạo ngân sách'}
+              {isPending ? (
+                <><Loader2 size={16} className="animate-spin" /> Đang xử lý...</>
+              ) : (
+                isEditing ? 'Cập nhật' : 'Tạo ngân sách'
+              )}
             </button>
           </div>
         </form>

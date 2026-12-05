@@ -22,7 +22,10 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { formatVND } from '@finance/api-client';
 import { transactionsAPI } from '@finance/api-client';
 import { useWallet } from '@/app/context/WalletContext';
+import { useCategories } from '@/_lib/hooks/finance';
+import { resolveCategoryId } from '@/_lib/category-map';
 import { toast } from 'sonner';
+import * as Sentry from '@sentry/nextjs';
 
 // ── Types ─────────────────────────────────────────────────────────────
 
@@ -130,6 +133,7 @@ function parsePreview(input: string): ParsedTransaction {
 export function InlineChatQuickAdd() {
   const queryClient = useQueryClient();
   const { wallets, defaultWallet } = useWallet();
+  const { data: categories = [] } = useCategories();
   const [messages, setMessages] = useState<Message[]>([
     {
       id: 'welcome',
@@ -140,10 +144,13 @@ export function InlineChatQuickAdd() {
   ]);
   const [inputValue, setInputValue] = useState('');
   const [isTyping, setIsTyping] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [mode, setMode] = useState<'chat' | 'suggest'>('chat');
   const [isFocused, setIsFocused] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const processingRef = useRef(false);
+  const queueRef = useRef<string[]>([]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -151,11 +158,22 @@ export function InlineChatQuickAdd() {
     }
   }, [messages, isTyping]);
 
-  // ── Send: parse locally for instant preview ──
-  const handleSend = async (text?: string) => {
-    const rawInput = (text ?? inputValue).trim();
-    if (!rawInput) return;
+  // ── Send: parse locally for instant preview, or ask AI for non-financial input ──
+  const processQueue = async () => {
+    if (processingRef.current || queueRef.current.length === 0) return;
+    processingRef.current = true;
 
+    while (queueRef.current.length > 0) {
+      const nextInput = queueRef.current.shift();
+      if (nextInput) {
+        await processInput(nextInput);
+      }
+    }
+
+    processingRef.current = false;
+  };
+
+  const processInput = async (rawInput: string) => {
     const userMsg: Message = {
       id: `user-${Date.now()}`,
       role: 'user',
@@ -163,7 +181,6 @@ export function InlineChatQuickAdd() {
       timestamp: new Date(),
     };
     setMessages(prev => [...prev, userMsg]);
-    setInputValue('');
     setIsTyping(true);
 
     // Simulate AI thinking time (300-800ms)
@@ -171,15 +188,67 @@ export function InlineChatQuickAdd() {
 
     const parsed = parsePreview(rawInput);
 
+    // No amount detected locally → call backend AI to let Gemini handle it
+    // (AI may return intent:"unknown" with a friendly suggestion, or still parse correctly)
     if (!parsed.amount) {
-      const errMsg: Message = {
-        id: `err-${Date.now()}`,
-        role: 'bot',
-        content: `Mình chưa nhận diện được số tiền. Bạn thử lại với định dạng: **"ăn sáng 50k"** hoặc **"mua sách 200k"** nhé!`,
-        timestamp: new Date(),
-        error: true,
-      };
-      setMessages(prev => [...prev, errMsg]);
+      try {
+        const walletId = defaultWallet?.id ?? wallets[0]?.id;
+        const result = await transactionsAPI.quickAdd(rawInput, walletId ? { walletId } : undefined);
+        const responseData = result?.data ?? result;
+
+        // intent:"unknown" → show AI's friendly suggestion
+        if (responseData?.type === 'unknown' || result?.type === 'unknown') {
+          const suggestion = responseData?.message || result?.message ||
+            'Mình chưa hiểu ý bạn 😊 Bạn có muốn ghi một khoản chi tiêu không? Ví dụ: \'ăn tối 80k\' hoặc \'nhận lương 5tr\'';
+          const aiMsg: Message = {
+            id: `ai-${Date.now()}`,
+            role: 'bot',
+            content: suggestion,
+            timestamp: new Date(),
+          };
+          setMessages(prev => [...prev, aiMsg]);
+          setIsTyping(false);
+          return;
+        }
+
+        // AI managed to parse it → show success and refresh
+        const savedTransaction = responseData?.data ?? responseData?.transaction ?? responseData;
+        const savedNote = savedTransaction?.note || rawInput;
+        const savedAmount = Number(savedTransaction?.amount ?? 0);
+
+        const successMsg: Message = {
+          id: `confirm-${Date.now()}`,
+          role: 'bot',
+          content: `✅ Đã lưu: **${savedNote}** — **${formatVND(savedAmount)}** vào danh sách giao dịch!`,
+          timestamp: new Date(),
+          confirmed: true,
+        };
+        setMessages(prev => [...prev, successMsg]);
+        queryClient.invalidateQueries({ queryKey: ['transactions'] });
+        queryClient.refetchQueries({ queryKey: ['transactions'] });
+        queryClient.invalidateQueries({ queryKey: ['budgets', 'summary'] });
+        queryClient.refetchQueries({ queryKey: ['budgets', 'summary'] });
+        queryClient.invalidateQueries({ queryKey: ['analytics'] });
+        queryClient.refetchQueries({ queryKey: ['analytics'] });
+        queryClient.invalidateQueries({ queryKey: ['wallets'] });
+        queryClient.refetchQueries({ queryKey: ['wallets'] });
+        queryClient.invalidateQueries({ queryKey: ['notifications'] });
+        queryClient.invalidateQueries({ queryKey: ['notifications', 'unread'] });
+      } catch (err: any) {
+        Sentry.captureException(err, { tags: { feature: 'inline_chat_quick_add' } });
+        const apiMsg = err?.response?.data?.error?.message || '';
+        const suggestion = apiMsg.includes('Không thể nhận diện')
+          ? 'Mình chưa nhận ra giao dịch này. Thử nhập rõ hơn nhé — ví dụ: **"ăn tối 80k"** hoặc **"nhận lương 5tr"**!'
+          : (apiMsg || 'Mình chưa nhận diện được số tiền. Bạn thử lại với định dạng: **"ăn sáng 50k"** hoặc **"mua sách 200k"** nhé!');
+        const errMsg: Message = {
+          id: `err-${Date.now()}`,
+          role: 'bot',
+          content: suggestion,
+          timestamp: new Date(),
+          error: true,
+        };
+        setMessages(prev => [...prev, errMsg]);
+      }
       setIsTyping(false);
       return;
     }
@@ -199,6 +268,15 @@ export function InlineChatQuickAdd() {
     setIsTyping(false);
   };
 
+  const handleSend = (text?: string) => {
+    const rawInput = (text ?? inputValue).trim();
+    if (!rawInput) return;
+    
+    setInputValue('');
+    queueRef.current.push(rawInput);
+    processQueue();
+  };
+
   // ── Confirm: call real API (backend re-parses with Gemini + saves) ──
   const handleConfirm = async (msg: Message) => {
     if (!msg.data) return;
@@ -208,38 +286,59 @@ export function InlineChatQuickAdd() {
       return;
     }
 
-    // Optimistic UI: mark as confirmed immediately
-    setMessages(prev =>
-      prev.map(m => m.id === msg.id ? { ...m, confirmed: true } : m)
-    );
+    setIsSaving(true);
+    // KHÔNG đánh dấu confirmed sớm — đợi wallet refetch xong mới hiện "Đã lưu"
 
     try {
-      // Send raw text to backend — AI re-parses and saves
-      const userInput = msg.originalInput || msg.data!.note;
-      const result = await transactionsAPI.quickAdd(userInput, { walletId });
+      // Dùng data đã parse local (regex) — không gọi backend AI parse lại, tránh double parsing
+      const parsed = msg.data!;
+      const categoryId = resolveCategoryId(parsed.category, parsed.type, categories);
+      // Note: transactionsAPI.create type is Partial<Transaction> (no walletId),
+      // but the actual API schema expects walletId. Cast to any.
+      await (transactionsAPI as any).create({
+        walletId,
+        categoryId,
+        amount: String(parsed.amount),
+        type: parsed.type,
+        note: parsed.note,
+        displayDate: parsed.date,
+        source: 'quick_add',
+      });
+      const savedNote = parsed.note;
+      const savedAmount = parsed.amount;
 
-      const confirmMsg: Message = {
-        id: `confirm-${Date.now()}`,
-        role: 'bot',
-        content: `✅ Đã lưu: **${result.note || msg.data.note}** — **${formatVND(Number(result.amount))}** vào danh sách giao dịch!`,
-        timestamp: new Date(),
-        confirmed: true,
-      };
-      setMessages(prev => [...prev, confirmMsg]);
-      toast.success(`Đã ghi nhận: ${result.note || msg.data.note}`, {
+      // Đợi wallet refetch xong → "Đã lưu" + số dư tụt hiện cùng lúc
+      await queryClient.refetchQueries({ queryKey: ['wallets'] });
+
+      setMessages(prev => {
+        const updated = prev.map(m => m.id === msg.id ? { ...m, confirmed: true } : m);
+        const confirmMsg: Message = {
+          id: `confirm-${Date.now()}`,
+          role: 'bot',
+          content: `✅ Đã lưu: **${savedNote}** — **${formatVND(savedAmount)}** vào danh sách giao dịch!`,
+          timestamp: new Date(),
+          confirmed: true,
+        };
+        return [...updated, confirmMsg];
+      });
+      toast.success(`Đã ghi nhận: ${savedNote}`, {
         icon: <Sparkles className="text-blue-500" />,
       });
 
-      // Invalidate queries to refresh budget summary and transactions
+      // Các refetch còn lại chạy ngầm
       queryClient.invalidateQueries({ queryKey: ['transactions'] });
+      queryClient.refetchQueries({ queryKey: ['transactions'] });
       queryClient.invalidateQueries({ queryKey: ['budgets', 'summary'] });
+      queryClient.refetchQueries({ queryKey: ['budgets', 'summary'] });
+      queryClient.invalidateQueries({ queryKey: ['analytics'] });
+      queryClient.refetchQueries({ queryKey: ['analytics'] });
       queryClient.invalidateQueries({ queryKey: ['wallet', 'cash'] });
-      queryClient.invalidateQueries({ queryKey: ['wallets'] });
+      queryClient.refetchQueries({ queryKey: ['wallet', 'cash'] });
+      queryClient.invalidateQueries({ queryKey: ['notifications'] });
+      queryClient.invalidateQueries({ queryKey: ['notifications', 'unread'] });
     } catch (err: any) {
-      // Rollback optimistic UI
-      setMessages(prev =>
-        prev.map(m => m.id === msg.id ? { ...m, confirmed: false } : m)
-      );
+      Sentry.captureException(err, { tags: { feature: 'inline_chat_confirm' } });
+      setIsSaving(false);
 
       const apiError = err?.response?.data?.error?.message || err?.message || '';
       const userMsg = apiError.includes('Không thể nhận diện')
@@ -254,7 +353,8 @@ export function InlineChatQuickAdd() {
         error: true,
       };
       setMessages(prev => [...prev, errMsg]);
-      toast.error(apiError || 'Có lỗi xảy ra khi lưu giao dịch.');
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -282,12 +382,12 @@ export function InlineChatQuickAdd() {
           <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 bg-emerald-400 rounded-full border-2 border-blue-600" />
         </div>
         <div>
-          <h3 className="text-[15px] font-black text-white">Finny AI</h3>
-          <p className="text-[11px] font-bold text-blue-200">OpenRouter AI • Online</p>
+          <h2 className="text-[15px] font-black text-white">Finny AI</h2>
+          <p className="text-[11px] font-bold text-blue-200">Gemini AI • Online</p>
         </div>
         <div className="ml-auto flex items-center gap-1.5 px-3 py-1.5 bg-white/10 rounded-full">
           <Sparkles size={12} className="text-yellow-300" />
-          <span className="text-[11px] font-black text-white">AI Parse</span>
+          <span className="text-[11px] font-black text-white">Xem trước</span>
         </div>
       </div>
 
@@ -343,10 +443,15 @@ export function InlineChatQuickAdd() {
                   >
                     <button
                       onClick={() => handleConfirm(msg)}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-[12px] font-black shadow-md shadow-emerald-500/20 transition-all hover:scale-105"
+                      disabled={isSaving}
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-[12px] font-black shadow-md shadow-emerald-500/20 transition-all hover:scale-105 disabled:opacity-50"
                     >
-                      <CheckCircle2 size={13} />
-                      Lưu ngay
+                      {isSaving ? (
+                        <span className="inline-block w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      ) : (
+                        <CheckCircle2 size={13} />
+                      )}
+                      {isSaving ? 'Đang lưu...' : 'Lưu ngay'}
                     </button>
                     <button
                       onClick={() => handleDiscard(msg.id)}

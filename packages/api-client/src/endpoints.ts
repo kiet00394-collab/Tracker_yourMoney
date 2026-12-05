@@ -10,10 +10,13 @@ import type {
   BudgetDetail,
   CategorySpending, 
   MonthlyTrend,
+  DailySummary,
   LoginCredentials,
   RegisterData,
   AuthResponse,
-  Wallet
+  Wallet,
+  OnboardingStatus,
+  CompleteOnboardingRequest,
 } from './types';
 
 /**
@@ -37,8 +40,19 @@ export const authAPI = {
 
 export const userAPI = {
   settings: () => apiClient.get('/api/v1/user/settings') as unknown as Promise<any>,
+  updateProfile: (data: { fullName?: string; avatarText?: string }) =>
+    apiClient.put<User>('/api/v1/user/profile', data) as unknown as Promise<User>,
   updateSettings: (data: Record<string, unknown>) =>
     apiClient.put('/api/v1/user/settings', data) as unknown as Promise<any>,
+  onboardingStatus: () =>
+    apiClient.get<OnboardingStatus>('/api/v1/user/onboarding/status') as unknown as Promise<OnboardingStatus>,
+  completeOnboarding: (data: CompleteOnboardingRequest) =>
+    (
+      apiClient.post<{ success: boolean; hasOnboarded: boolean; samplePackSeeded: boolean }>(
+        '/api/v1/user/onboarding/complete',
+        data,
+      ) as unknown as Promise<{ success: boolean; hasOnboarded: boolean; samplePackSeeded: boolean }>
+    ),
 };
 
 export const budgetAPI = {
@@ -64,13 +78,6 @@ export const transactionsAPI = {
     ) as unknown as Promise<any>,
   update: (id: string, data: Partial<Transaction>) =>
     apiClient.put<Transaction>(`/api/v1/transactions/${id}`, data) as unknown as Promise<Transaction>,
-  importCSV: (formData: FormData, idempotencyKey?: string) =>
-    apiClient.post<{ imported: number; skipped: number; errors: string[] }>('/api/v1/transactions/import', formData, {
-      headers: {
-        'Content-Type': 'multipart/form-data',
-        ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
-      },
-    }) as unknown as Promise<{ imported: number; skipped: number; errors: string[] }>,
 };
 
 export const goalsAPI = {
@@ -102,10 +109,12 @@ export const billsAPI = {
 };
 
 export const analyticsAPI = {
-  categorySpending: (month?: string) => 
-    apiClient.get<CategorySpending[]>('/api/v1/analytics/category-spending', { params: { month } }) as unknown as Promise<CategorySpending[]>,
-  monthlyTrend: (months: number = 6) => 
-    apiClient.get<MonthlyTrend[]>('/api/v1/analytics/monthly-trend', { params: { months } }) as unknown as Promise<MonthlyTrend[]>,
+  categorySpending: (month?: string, date?: string) =>
+    apiClient.get<CategorySpending[]>('/api/v1/analytics/category-spending', { params: { month, date } }) as unknown as Promise<CategorySpending[]>,
+  dailySummary: (date?: string) =>
+    apiClient.get<DailySummary>('/api/v1/analytics/daily-summary', { params: { date } }) as unknown as Promise<DailySummary>,
+  monthlyTrend: (months?: number, endMonth?: string) =>
+    apiClient.get<MonthlyTrend[]>('/api/v1/analytics/monthly-trend', { params: { months, endMonth } }) as unknown as Promise<MonthlyTrend[]>,
 };
 
 export const walletAPI = {
@@ -121,10 +130,6 @@ export const walletAPI = {
     apiClient.put<Wallet>(`/api/v1/wallet/${id}`, data) as unknown as Promise<Wallet>,
   delete: (id: string) =>
     apiClient.delete(`/api/v1/wallet/${id}`) as unknown as Promise<void>,
-  transfer: (data: { fromWalletId: string; toWalletId: string; amount: string; note?: string }, idempotencyKey?: string) =>
-    apiClient.post<{ source: Wallet; target: Wallet }>('/api/v1/wallet/transfer', data, {
-      headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}
-    }) as unknown as Promise<{ source: Wallet; target: Wallet }>,
 };
 
 export const notificationAPI = {

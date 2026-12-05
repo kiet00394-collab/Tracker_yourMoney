@@ -8,7 +8,7 @@ import type { CategoryRepository } from "@finance/db/src/repositories/category-r
 import type { ICache } from "@finance/cache";
 import type { AIService } from "./ai-service";
 import { eventBus } from "../lib/event-bus";
-import { db, wallets, walletLogs, transactions, and, eq, sql } from "@finance/db";
+import { db, wallets, walletLogs, transactions, notifications, and, eq, sql } from "@finance/db";
 import Decimal from "decimal.js";
 
 /**
@@ -109,7 +109,37 @@ export class TransactionService {
     // Invalidate related caches
     eventBus.emit({ type: 'budget:invalidated', userId });
 
+    await this.createTransactionNotification(userId, result, input.type);
+
     return result;
+  }
+
+  private async createTransactionNotification(userId: string, transaction: any, type: string) {
+    try {
+      const isIncome = type === "income";
+      const amount = new Decimal(transaction.amount ?? "0").toNumber();
+      const formatter = new Intl.NumberFormat("vi-VN", { style: "currency", currency: "VND", maximumFractionDigits: 0 });
+      const note = transaction.note ? String(transaction.note) : isIncome ? "Thu nhập" : "Chi tiêu";
+
+      await db.insert(notifications).values({
+        userId: userId as any,
+        type: "system",
+        title: isIncome ? "Đã ghi nhận thu nhập" : "Đã ghi nhận chi tiêu",
+        body: `
+          ${note} - ${formatter.format(amount)} đã được thêm vào giao dịch.
+        `.trim(),
+        icon: isIncome ? "💰" : "✅",
+        actionUrl: "/transactions",
+        metadata: {
+          event: "transaction_created",
+          transactionId: String(transaction.id),
+          amount: transaction.amount,
+          transactionType: type,
+        },
+      });
+    } catch (error: any) {
+      logger.warn({ event: "NOTIFICATION_CREATE_FAILED", userId, transactionId: transaction?.id, error: error?.message });
+    }
   }
 
   async getTransaction(userId: string, id: string) {
@@ -136,176 +166,65 @@ export class TransactionService {
   }
 
   /**
-   * CSV Import: parse CSV rows and bulk-create transactions.
-   * Expected CSV format: date,amount,type,note,category (header row optional)
-   * Returns summary with count of imported, skipped, and errors.
-   */
-  async importCSV(userId: string, csvText: string, walletId: string, batchKey?: string) {
-    const lines = csvText.trim().split("\n");
-    if (lines.length < 1) throw new Error("File CSV rỗng");
-
-    // Detect and skip header row
-    const headerLine = lines[0].toLowerCase();
-    const hasHeader = /ngày|date|số tiền|amount|loại|type|ghi chú|note|danh mục|category/.test(headerLine);
-    const dataLines = hasHeader ? lines.slice(1) : lines;
-
-    const errors: string[] = [];
-    let imported = 0;
-    let skipped = 0;
-
-    for (let i = 0; i < dataLines.length; i++) {
-      const line = dataLines[i].trim();
-      if (!line) { skipped++; continue; }
-
-      const rowNumber = i + (hasHeader ? 2 : 1);
-      const cols = this.parseCSVLine(line);
-      if (cols.length < 4) {
-        errors.push(`Dòng ${rowNumber}: không đủ cột (cần: ngày,số tiền,loại,ghi chú)`);
-        skipped++;
-        continue;
-      }
-
-      const [dateStr, amountStr, typeStr, noteStr, categoryStr] = cols;
-
-      // Validate date
-      const dateMatch = dateStr?.trim().match(/^(\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{4})$/);
-      if (!dateMatch) {
-        errors.push(`Dòng ${rowNumber}: ngày không hợp lệ (${dateStr})`);
-        skipped++;
-        continue;
-      }
-      let displayDate = dateStr.trim();
-      // Convert DD/MM/YYYY to YYYY-MM-DD
-      if (displayDate.includes("/")) {
-        const [d, m, y] = displayDate.split("/");
-        displayDate = `${y}-${m.padStart(2, "0")}-${d.padStart(2, "0")}`;
-      }
-
-      // Validate amount
-      const cleanAmount = amountStr?.trim().replace(/[^0-9.-]/g, "") || "0";
-      if (!/^-?\d+(\.\d+)?$/.test(cleanAmount) || parseFloat(cleanAmount) === 0) {
-        errors.push(`Dòng ${rowNumber}: số tiền không hợp lệ (${amountStr})`);
-        skipped++;
-        continue;
-      }
-
-      // Validate type
-      const rawType = typeStr?.trim().toLowerCase() || "";
-      const type = rawType.includes("thu") || rawType === "income" ? "income" :
-                   rawType.includes("chi") || rawType === "expense" ? "expense" :
-                   rawType === "transfer" ? "transfer" : null;
-      if (!type) {
-        errors.push(`Dòng ${rowNumber}: loại không hợp lệ (${typeStr}), dùng 'income' hoặc 'expense'`);
-        skipped++;
-        continue;
-      }
-
-      let categoryId: number | undefined;
-      const catName = categoryStr?.trim();
-      if (catName && (type === "income" || type === "expense")) {
-        categoryId = await this.aiService.resolveOrCreateCategory(
-          userId,
-          catName,
-          type
-        );
-      }
-
-      try {
-        await this.createTransaction(userId, {
-          walletId: walletId as any,
-          categoryId: categoryId || 1,
-          amount: cleanAmount,
-          type,
-          note: noteStr?.trim() || undefined,
-          displayDate,
-          source: "import",
-          idempotencyKey: batchKey ? `${batchKey}_row${rowNumber}` : undefined,
-        });
-        imported++;
-      } catch (e: any) {
-        // Duplicate idempotency key = safe to skip
-        if (e.message?.includes("ER_DUP_ENTRY") || e.message?.includes("Duplicate")) {
-          skipped++;
-        } else {
-          errors.push(`Dòng ${rowNumber}: ${e.message}`);
-          skipped++;
-        }
-      }
-    }
-
-    return { imported, skipped, errors };
-  }
-
-  /** Parse a CSV line handling quoted fields */
-  private parseCSVLine(line: string): string[] {
-    const result: string[] = [];
-    let current = "";
-    let inQuotes = false;
-    for (const ch of line) {
-      if (ch === '"') {
-        inQuotes = !inQuotes;
-      } else if (ch === "," && !inQuotes) {
-        result.push(current);
-        current = "";
-      } else {
-        current += ch;
-      }
-    }
-    result.push(current);
-    return result;
-  }
-
-  /**
    * High-level business logic for "Quick Add" via Natural Language.
    * 
-   * Uses a chain: Gemini AI → Regex fallback.
-   * If the primary adapter has an async parseAsync method, it uses that.
+   * Chain: Regex first (fast, reliable) → AI fallback (handles complex/unstructured input).
+   * AI adapter has 2 API key fallback (AI_API_KEY → AI_API_KEY_2).
    */
   async quickAdd(userId: string, text: string, options: { walletId?: string; categoryId?: number; idempotencyKey?: string } = {}): Promise<any> {
-    let parsed: NLPParsedResult;
+    let parsed: NLPParsedResult | undefined;
 
-    // ── Attempt 1: Try async AI adapter (Gemini) ──
-    try {
-      if (this.nlpAdapter instanceof GeminiNLPAdapter) {
-        parsed = await (this.nlpAdapter as GeminiNLPAdapter).parseAsync(text);
-        logger.info({ event: "QUICK_ADD_PARSED_BY_AI", input: text, intent: parsed.intent });
-      } else {
-        parsed = this.nlpAdapter.parse(text);
+    // ── Attempt 1: Regex parser (sync, fast, no API cost) ──
+    if (this.fallbackNLPAdapter) {
+      try {
+        parsed = this.fallbackNLPAdapter.parse(text);
+        logger.info({ event: "QUICK_ADD_PARSED_BY_REGEX", input: text, intent: parsed.intent });
+      } catch (_regexError: any) {
+        // Regex failed → fall through to AI
+        logger.info({ event: "QUICK_ADD_REGEX_FAILED", input: text, error: _regexError.message });
       }
-    } catch (e: any) {
-      // ── Attempt 2: Fallback to sync Regex adapter ──
-      const canFallback = this.fallbackNLPAdapter && !(e instanceof UnparseableInputError);
-      const isUnparseable = e instanceof UnparseableInputError;
-      
-      if (isUnparseable || canFallback) {
-        if (this.fallbackNLPAdapter) {
-          try {
-            parsed = this.fallbackNLPAdapter.parse(text);
-            logger.info({ event: "QUICK_ADD_FALLBACK_REGEX", input: text, intent: parsed.intent });
-          } catch (fbError: any) {
-            if (fbError instanceof UnparseableInputError) throw fbError;
-            throw new UnparseableInputError(text);
-          }
+    }
+
+    // ── Attempt 2: AI adapter (Gemini) with dual API key fallback ──
+    if (!parsed) {
+      try {
+        if (this.nlpAdapter instanceof GeminiNLPAdapter) {
+          parsed = await (this.nlpAdapter as GeminiNLPAdapter).parseAsync(text);
+          logger.info({ event: "QUICK_ADD_PARSED_BY_AI", input: text, intent: parsed.intent });
         } else {
-          throw e;
+          parsed = this.nlpAdapter.parse(text);
         }
-      } else {
-        throw e;
+      } catch (e: any) {
+        if (e instanceof UnparseableInputError) throw e;
+        throw new UnparseableInputError(text);
       }
+    }
+
+    if (!parsed) {
+      throw new UnparseableInputError(text);
     }
 
     // ── Handle Non-Transaction Intents ──
-    if (parsed!.intent === "create_wallet") {
-      const walletName = parsed!.walletName || parsed!.keyword || "Ví mới";
-      const resolvedWalletId = await this.aiService.resolveOrCreateWallet(userId, walletName, parsed!.metadata);
+
+    // Unknown intent: AI couldn't identify a financial action
+    if (parsed.intent === "unknown") {
+      return {
+        type: "unknown",
+        suggestion: parsed.suggestion || "Mình chưa hiểu ý bạn 😊 Bạn có muốn ghi một khoản chi tiêu không? Ví dụ: 'ăn tối 80k' hoặc 'nhận lương 5tr'",
+      };
+    }
+
+    if (parsed.intent === "create_wallet") {
+      const walletName = parsed.walletName || parsed.keyword || "Ví mới";
+      const resolvedWalletId = await this.aiService.resolveOrCreateWallet(userId, walletName, parsed.metadata);
       const [wallet] = await db.select().from(wallets).where(and(eq(wallets.id, resolvedWalletId as any), eq(wallets.userId, userId as any))).limit(1);
       return { type: "wallet", data: wallet };
     }
 
-    if (parsed!.intent === "create_category") {
-      const categoryName = parsed!.keyword || "Danh mục mới";
-      const type = (parsed!.type === "income" ? "income" : "expense") as "income" | "expense";
-      const resolvedCategoryId = await this.aiService.resolveOrCreateCategory(userId, categoryName, type, parsed!.metadata);
+    if (parsed.intent === "create_category") {
+      const categoryName = parsed.keyword || "Danh mục mới";
+      const type = (parsed.type === "income" ? "income" : "expense") as "income" | "expense";
+      const resolvedCategoryId = await this.aiService.resolveOrCreateCategory(userId, categoryName, type, parsed.metadata);
       const category = await this.categoryRepository.findById(resolvedCategoryId, userId);
       return { type: "category", data: category };
     }
@@ -313,21 +232,21 @@ export class TransactionService {
     let categoryId = options.categoryId;
 
     // If no category ID provided, use AI to resolve or auto-create
-    if (!categoryId && parsed!.keyword) {
+    if (!categoryId && parsed.keyword) {
       try {
-        const resolvedType = (parsed!.type === "income" ? "income" : "expense") as "income" | "expense";
+        const resolvedType = (parsed.type === "income" ? "income" : "expense") as "income" | "expense";
         categoryId = await this.aiService.resolveOrCreateCategory(
           userId,
-          parsed!.keyword,
+          parsed.keyword,
           resolvedType,
-          parsed!.metadata
+          parsed.metadata
         );
       } catch (e: any) {
-        logger.warn({ event: "AI_RESOLVE_CATEGORY_FAILED", keyword: parsed!.keyword, error: e.message });
+        logger.warn({ event: "AI_RESOLVE_CATEGORY_FAILED", keyword: parsed.keyword, error: e.message });
         // Fallback: try simple match
         const categories = await this.categoryRepository.findAll(userId);
         const matched = categories.find((c: any) =>
-          c.name.toLowerCase().includes(parsed!.keyword!.toLowerCase())
+          c.name.toLowerCase().includes(parsed.keyword!.toLowerCase())
         );
         categoryId = matched?.id;
       }
@@ -339,14 +258,14 @@ export class TransactionService {
     let walletId = options.walletId;
 
     // Resolve or auto-create wallet if hint exists
-    if (parsed!.walletName) {
+    if (parsed.walletName) {
       try {
-        const resolvedWalletId = await this.aiService.resolveOrCreateWallet(userId, parsed!.walletName, parsed!.metadata);
+        const resolvedWalletId = await this.aiService.resolveOrCreateWallet(userId, parsed.walletName, parsed.metadata);
         if (resolvedWalletId) {
           walletId = resolvedWalletId;
         }
       } catch (e: any) {
-        logger.warn({ event: "AI_RESOLVE_WALLET_FAILED", walletName: parsed!.walletName, error: e.message });
+        logger.warn({ event: "AI_RESOLVE_WALLET_FAILED", walletName: parsed.walletName, error: e.message });
       }
     }
 
@@ -361,16 +280,16 @@ export class TransactionService {
       }
     }
 
-    if (!parsed!.amount || !parsed!.type) {
+    if (!parsed.amount || !parsed.type) {
       throw new UnparseableInputError(text);
     }
 
     const transaction = await this.createTransaction(userId, {
       walletId: walletId!,
       categoryId,
-      amount: parsed!.amount,
-      type: parsed!.type,
-      note: parsed!.note,
+      amount: parsed.amount,
+      type: parsed.type,
+      note: parsed.note,
       displayDate: new Date().toISOString().split('T')[0] as any,
       source: 'quick_add',
       idempotencyKey: options.idempotencyKey,

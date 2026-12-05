@@ -1,10 +1,25 @@
 'use client';
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { useState } from 'react';
-import { toast } from 'sonner';
-import { WalletProvider } from './context/WalletContext';
+import { useEffect, useState, Suspense } from 'react';
+import { usePathname, useSearchParams } from 'next/navigation';
+import { Toaster, toast } from 'sonner';
 import { AuthProvider } from './context/AuthProvider';
+import { pageview } from '@/_lib/gtag';
+
+function AnalyticsTracker() {
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+
+  useEffect(() => {
+    if (!pathname) return;
+    const query = searchParams?.toString();
+    const url = query ? `${pathname}?${query}` : pathname;
+    pageview(url);
+  }, [pathname, searchParams]);
+
+  return null;
+}
 
 export function Providers({ children }: { children: React.ReactNode }) {
   const [queryClient] = useState(
@@ -19,7 +34,11 @@ export function Providers({ children }: { children: React.ReactNode }) {
             onError: (err: any) => {
               // Global 401 handler — redirect to login
               if (err?.status === 401) {
-                if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
+                if (
+                  typeof window !== 'undefined' &&
+                  !window.location.pathname.includes('/login') &&
+                  !window.location.pathname.includes('/onboarding')
+                ) {
                   window.location.href = '/login';
                 }
                 return;
@@ -38,10 +57,12 @@ export function Providers({ children }: { children: React.ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>
       <AuthProvider>
-        <WalletProvider>
-          {children}
-        </WalletProvider>
+        <Suspense fallback={null}>
+          <AnalyticsTracker />
+        </Suspense>
+        {children}
       </AuthProvider>
+      <Toaster position="top-right" richColors />
     </QueryClientProvider>
   );
 }

@@ -3,12 +3,12 @@
 //
 // [v12.0-A] display_date DATE — ngày user tự chọn cho sổ cái, không có timezone confusion
 //           Budget Engine filters: WHERE display_date BETWEEN '2026-04-01' AND '2026-04-30'
-// [v12.0-C] type enum includes 'transfer' for wallet-to-wallet moves
+// type enum: income | expense
 //
 // ⚡ COMPOSITE INDEX (user_id, display_date) — CRITICAL for Budget Engine performance
 import {
   bigint, integer, decimal, varchar, timestamp, date,
-  pgTable, pgEnum, index, check, bigserial,
+  pgTable, pgEnum, index, check,
 } from "drizzle-orm/pg-core";
 import { sql, relations } from "drizzle-orm";
 import { users } from "./users";
